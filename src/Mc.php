@@ -3,6 +3,8 @@
 namespace Volkv\McClient;
 
 use Carbon\Carbon;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -60,13 +62,20 @@ class Mc
 
     // ---- heartbeats (dead-man-switch for workers/crons) ----
 
+    /**
+     * Sent once more after a pause when the hub did not answer or answered 5xx. A beat is the
+     * one call whose loss raises an alert: the hub declares it missed after two silent
+     * intervals, and two connect timeouts in a row did that to schedulers that never stopped.
+     * The hub keeps the latest beat per name, so a first one that did arrive changes nothing.
+     * The calling cron or worker waits out the pause — only while the hub is unreachable.
+     */
     public static function beat(string $name, int $intervalSeconds = 3600): void
     {
-        self::post('/api/ingest/heartbeat', [
+        self::send('/api/ingest/heartbeat', [
             'slug' => config('mc-client.slug'),
             'name' => $name,
             'interval_seconds' => $intervalSeconds,
-        ]);
+        ], attempts: 2);
     }
 
     // ---- app errors (deduped by the hub per fingerprint; throttled here) ----
@@ -125,12 +134,26 @@ class Mc
     /** Fire-and-forget POST to the hub; logs failures, never throws. */
     public static function post(string $path, array $payload): bool
     {
+        return self::send($path, $payload, attempts: 1);
+    }
+
+    private static function send(string $path, array $payload, int $attempts): bool
+    {
         if (!self::enabled()) {
             return false;
         }
 
         try {
-            $response = Http::timeout((int) config('mc-client.http_timeout', 3))
+            $response = Http::connectTimeout((int) config('mc-client.connect_timeout', 2))
+                ->timeout((int) config('mc-client.http_timeout', 3))
+                ->retry(
+                    $attempts,
+                    (int) config('mc-client.beat_retry_delay_seconds', 10) * 1000,
+                    // A 4xx is the hub's answer; asking again would get the same one.
+                    fn (Throwable $e) => $e instanceof ConnectionException
+                        || ($e instanceof RequestException && $e->response->serverError()),
+                    throw: false,
+                )
                 ->withToken(config('mc-client.token'))
                 ->post(rtrim((string) config('mc-client.url'), '/') . $path, $payload);
 

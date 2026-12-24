@@ -6,7 +6,7 @@ Ships three things from a Laravel app to a central [Mission Control](https://git
 2. **App errors** — `Mc::reportError($e)` sends deduplicated, throttled error reports (`/api/ingest/error`).
 3. **Worker heartbeats** — `Mc::beat('queue:default', 300)` is a dead-man-switch for crons and workers (`/api/ingest/heartbeat`).
 
-Every call is **fail-safe**: missing config → silent no-op; network/HTTP errors are logged, never thrown.
+Every call is **fail-safe**: missing config → silent no-op; network/HTTP errors are logged, never thrown. A request gives up after 2 s without a connection (`connect_timeout`) and after 3 s in all (`http_timeout`).
 
 ## Install
 
@@ -83,7 +83,7 @@ $schedule->call(fn () => Mc::beat('scheduler', 300))->everyFiveMinutes();
 Mc::beat('queue:default', 600);
 ```
 
-The hub alerts when a heartbeat goes silent for 2× its interval.
+The hub alerts when a heartbeat goes silent for 2× its interval. A beat that got no answer or a 5xx is sent once more after `beat_retry_delay_seconds` (10); the caller waits for it — up to 16 s while the hub is unreachable.
 
 ## License
 
