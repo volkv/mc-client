@@ -21,7 +21,17 @@ return [
     // later push forever.
     'push_max_catchup_days' => 30,
 
+    // Whole request, connecting included.
     'http_timeout' => 3,
+
+    // Connecting alone: with the hub down an error report holds the user's 5xx response for
+    // this long, not for the whole http_timeout. Two seconds outlive one lost SYN (resent
+    // after 1 s).
+    'connect_timeout' => 2,
+
+    // Pause before a heartbeat is sent a second time. Not shorter: on 15 Oct 2026 two beats
+    // five seconds apart both ran into the same connect timeout.
+    'beat_retry_delay_seconds' => 10,
 
     // Min seconds between reports of the same error fingerprint.
     'error_throttle_seconds' => 60,

@@ -2,9 +2,13 @@
 
 namespace Volkv\McClient\Tests;
 
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Factory;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Sleep;
 use Orchestra\Testbench\TestCase;
 use RuntimeException;
 use Volkv\McClient\Jobs\PushCounts;
@@ -119,6 +123,89 @@ class McTest extends TestCase
         Mc::reportError($error);
 
         Http::assertSentCount(1);
+    }
+
+    /** Two beats lost in a row are a false `missed` on the hub: a lost one is sent again after a pause. */
+    public function test_a_beat_the_hub_did_not_take_is_sent_once_more_after_the_pause(): void
+    {
+        Sleep::fake();
+        $answers = [
+            'no connection' => fn () => throw new ConnectionException('Connection timed out'),
+            'a 5xx' => fn () => Http::response('down', 503),
+        ];
+
+        foreach ($answers as $case => $firstAnswer) {
+            Http::swap(new Factory);
+            $sent = 0;
+            Http::fake(function () use (&$sent, $firstAnswer) {
+                return ++$sent === 1 ? $firstAnswer() : Http::response(['ok' => true]);
+            });
+
+            Mc::beat('scheduler', 300);
+
+            $this->assertSame(2, $sent, $case);
+        }
+
+        Sleep::assertSequence([Sleep::for(10)->seconds(), Sleep::for(10)->seconds()]);
+    }
+
+    public function test_a_beat_is_given_up_after_the_second_attempt_without_throwing(): void
+    {
+        Sleep::fake();
+        Log::spy();
+        $sent = 0;
+        Http::fake(function () use (&$sent) {
+            $sent++;
+            throw new ConnectionException('Connection timed out');
+        });
+
+        Mc::beat('scheduler', 300);
+
+        $this->assertSame(2, $sent);
+        Log::shouldHaveReceived('warning')->once();
+    }
+
+    public function test_a_beat_the_hub_refused_is_not_sent_again(): void
+    {
+        Sleep::fake();
+        Http::fake(['*' => Http::response('unknown project', 422)]);
+
+        Mc::beat('scheduler', 300);
+
+        Http::assertSentCount(1);
+        Sleep::assertNeverSlept();
+    }
+
+    /** An error report runs inside the user's request: it waits for nothing and never repeats. */
+    public function test_an_error_report_is_sent_once_even_when_the_hub_is_down(): void
+    {
+        Sleep::fake();
+        $sent = 0;
+        Http::fake(function () use (&$sent) {
+            $sent++;
+            throw new ConnectionException('Connection timed out');
+        });
+
+        Mc::reportError(new RuntimeException('the original failure'));
+
+        $this->assertSame(1, $sent);
+        Sleep::assertNeverSlept();
+    }
+
+    public function test_every_request_carries_its_connect_and_total_timeouts(): void
+    {
+        config(['mc-client.connect_timeout' => 1, 'mc-client.http_timeout' => 4]);
+        $options = [];
+        Http::fake(function ($request, array $requestOptions) use (&$options) {
+            $options[] = [$requestOptions['connect_timeout'], $requestOptions['timeout']];
+
+            return Http::response(['ok' => true]);
+        });
+
+        Mc::beat('scheduler', 300);
+        Mc::reportError(new RuntimeException('x'));
+
+        $this->assertSame([[1, 4], [1, 4]], $options);
     }
 
     /** @return array{0: \Closure, 1: \Closure} a hub switch and the dates of each accepted request */
