@@ -48,7 +48,7 @@ use Volkv\McClient\Jobs\PushCounts;
 $schedule->job(new PushCounts)->environments(['production'])->dailyAt('05:50');
 ```
 
-The **first** push ships the full history (including the legacy `loggio` table when present — sums per event+date); later runs re-send only a trailing window. Event names are normalized by the hub (`Premium Conversions` → `business.premium_conversions`).
+The **first** push ships the full history (including the legacy `loggio` table when present — sums per event+date); later runs re-send only a trailing window, or everything since the last complete push after an outage. The day that push reached is kept in `mc_push_state`, so clearing the cache costs nothing. Event names are normalized by the hub (`Premium Conversions` → `business.premium_conversions`).
 
 ### Migrating from loggio
 

@@ -221,6 +221,13 @@ class McTest extends TestCase
         });
     }
 
+    private function pushedThrough(): ?string
+    {
+        $day = DB::table('mc_push_state')->value('pushed_through');
+
+        return $day === null ? null : substr((string) $day, 0, 10);
+    }
+
     private function dailyRow(string $day, int $count = 1): void
     {
         $this->travelTo($day.' 12:00:00 Europe/Moscow');
@@ -285,38 +292,27 @@ class McTest extends TestCase
         // fell out of it, and the push completes again with the ordinary tail.
         $this->assertLessThanOrEqual(6, $widest);
         $this->assertSame(['2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20'], array_merge(...$sent));
-        $this->assertSame('2026-11-20', Cache::get('mc-client:business-backfilled'));
+        $this->assertSame('2026-11-20', $this->pushedThrough());
     }
 
-    public function test_an_unreadable_marker_resends_the_tail_and_does_not_throw(): void
+    /** A deploy clears the cache; the push must not take that for its first run. */
+    public function test_a_cleared_cache_does_not_send_the_history_again(): void
     {
         $up = true;
         $sent = [];
         $this->fakeHub($up, $sent);
         $this->dailyRow('2026-11-01');
+        $this->dailyRow('2026-11-09');
+        (new PushCounts)->handle();
+        $this->assertSame(['2026-11-01', '2026-11-09'], array_merge(...$sent));
+
+        Cache::flush();
         $this->dailyRow('2026-11-10');
-        Cache::forever('mc-client:business-backfilled', 'not-a-date');
-
-        (new PushCounts)->handle();
-
-        $this->assertSame(['2026-11-10'], array_merge(...$sent));
-    }
-
-    /** 0.2.1 wrote the marker as an ISO time; it is read as its counter day. */
-    public function test_an_iso_marker_from_the_previous_version_is_read_as_a_counter_day(): void
-    {
-        $up = true;
         $sent = [];
-        $this->fakeHub($up, $sent);
-        foreach (['2026-11-01', '2026-11-02', '2026-11-10'] as $day) {
-            $this->dailyRow($day);
-        }
-        // 01.11 23:30 in Moscow, written by an app running in UTC.
-        Cache::forever('mc-client:business-backfilled', '2026-11-01T20:30:00+00:00');
-
         (new PushCounts)->handle();
 
-        $this->assertSame(['2026-11-01', '2026-11-02', '2026-11-10'], array_merge(...$sent));
+        $this->assertSame(['2026-11-09', '2026-11-10'], array_merge(...$sent));
+        $this->assertSame(1, DB::table('mc_push_state')->count());
     }
 
     /**
@@ -336,7 +332,7 @@ class McTest extends TestCase
         Mc::count('Copies');
         (new PushCounts)->handle();
 
-        $this->assertSame('2026-11-01', Cache::get('mc-client:business-backfilled'));
+        $this->assertSame('2026-11-01', $this->pushedThrough());
         date_default_timezone_set('UTC');
     }
 
@@ -351,7 +347,7 @@ class McTest extends TestCase
         foreach (array_chunk($rows, 1000) as $part) {
             DB::table('mc_counts')->insert($part);
         }
-        Cache::forever('mc-client:business-backfilled', '2026-11-09');
+        DB::table('mc_push_state')->insert(['id' => 1, 'pushed_through' => '2026-11-09']);
 
         $calls = 0;
         Http::fake(function () use (&$calls) {
@@ -360,10 +356,10 @@ class McTest extends TestCase
         (new PushCounts)->handle();
 
         $this->assertSame(3, $calls);
-        $this->assertSame('2026-11-09', Cache::get('mc-client:business-backfilled'));
+        $this->assertSame('2026-11-09', $this->pushedThrough());
 
         (new PushCounts)->handle();
         $this->assertSame(6, $calls);
-        $this->assertSame('2026-11-10', Cache::get('mc-client:business-backfilled'));
+        $this->assertSame('2026-11-10', $this->pushedThrough());
     }
 }

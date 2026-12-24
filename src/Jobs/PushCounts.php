@@ -8,7 +8,6 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
@@ -26,7 +25,8 @@ class PushCounts implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    private const BACKFILL_MARKER = 'mc-client:business-backfilled';
+    private const STATE_TABLE = 'mc_push_state';
+    private const STATE_ID = 1;
     private const CHUNK = 5000;
 
     public function handle(): void
@@ -39,7 +39,7 @@ class PushCounts implements ShouldQueue
         // the read and before a push that finishes past midnight is still in
         // the window of the next run.
         $readDay = $this->today();
-        $since = $this->since(Cache::get(self::BACKFILL_MARKER), $readDay);
+        $since = $this->since($this->pushedThrough(), $readDay);
 
         $counts = $this->collect($since);
         if ($counts->isEmpty()) {
@@ -56,37 +56,38 @@ class PushCounts implements ShouldQueue
         }
 
         if ($allOk) {
-            Cache::forever(self::BACKFILL_MARKER, $readDay->format('Y-m-d'));
+            DB::table(self::STATE_TABLE)->updateOrInsert(
+                ['id' => self::STATE_ID],
+                ['pushed_through' => $readDay->format('Y-m-d')],
+            );
         } else {
             Log::warning('mc-client: business push incomplete — will retry next run');
         }
     }
 
     /**
-     * First run (no marker) → full history. Afterwards the trailing window, but
-     * reaching back to the day the last complete push read: the marker is
-     * written only when every chunk landed, so a hub outage longer than the
-     * window used to leave the days in between unpushed for good. Re-pushing a
-     * day is harmless — the hub dedupes on read.
+     * First run (nothing pushed yet) → full history. Afterwards the trailing window, but
+     * reaching back to the day the last complete push read: that day is recorded only when
+     * every chunk landed, so a hub outage longer than the window used to leave the days in
+     * between unpushed for good. Re-pushing a day is harmless — the hub dedupes on read.
      *
-     * The catch-up is capped (push_max_catchup_days): a chunk the hub rejects
-     * for good would otherwise keep the marker in place and grow every push by
-     * a day, forever. Days past the cap are given up, loudly.
+     * The catch-up is capped (push_max_catchup_days): a chunk the hub rejects for good would
+     * otherwise keep the recorded day in place and grow every push by a day, forever. Days
+     * past the cap are given up, loudly.
      *
-     * All days are counter days, in mc-client.timezone — the zone mc_counts.date
-     * is written in — not the app's.
+     * All days are counter days, in mc-client.timezone — the zone mc_counts.date is written
+     * in — not the app's.
      */
-    private function since(mixed $marker, Carbon $today): ?string
+    private function since(?Carbon $last, Carbon $today): ?string
     {
-        if ($marker === null) {
+        if ($last === null) {
             return null;
         }
 
         $tail = $today->copy()->subDays((int) config('mc-client.push_tail_days', 3));
         $floor = $today->copy()->subDays((int) config('mc-client.push_max_catchup_days', 30));
 
-        $last = $this->markerDay($marker);
-        if ($last === null || $last->greaterThanOrEqualTo($tail)) {
+        if ($last->greaterThanOrEqualTo($tail)) {
             return $tail->format('Y-m-d');
         }
         if ($last->lessThan($floor)) {
@@ -98,23 +99,15 @@ class PushCounts implements ShouldQueue
         return $last->format('Y-m-d');
     }
 
-    /** The marker as a counter day: Y-m-d now, an ISO time before 0.2.2; anything else → null. */
-    private function markerDay(mixed $marker): ?Carbon
+    /** The counter day the last complete push read; null before the first one. */
+    private function pushedThrough(): ?Carbon
     {
-        if (!is_string($marker)) {
-            return null;
-        }
-        $timezone = config('mc-client.timezone', 'Europe/Moscow');
+        $day = DB::table(self::STATE_TABLE)->where('id', self::STATE_ID)->value('pushed_through');
 
-        try {
-            return preg_match('/^\d{4}-\d{2}-\d{2}$/', $marker) === 1
-                ? Carbon::createFromFormat('Y-m-d', $marker, $timezone)->startOfDay()
-                : Carbon::parse($marker)->timezone($timezone)->startOfDay();
-        } catch (\Throwable) {
-            Log::warning('mc-client: unreadable business push marker, re-sending the trailing window only');
-
-            return null;
-        }
+        // The first ten characters: a driver may hand a date column back with a time.
+        return $day === null
+            ? null
+            : Carbon::createFromFormat('Y-m-d', substr((string) $day, 0, 10), config('mc-client.timezone', 'Europe/Moscow'))->startOfDay();
     }
 
     private function today(): Carbon
